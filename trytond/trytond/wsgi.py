@@ -214,6 +214,16 @@ class TrytondWSGI(object):
                 else:
                     response = data
 
+            if isinstance(response, exceptions.HTTPException):
+                if (response.code and response.code >= 500
+                        and request.path.startswith('/download/')):
+                    description = response.description or (
+                        'Unexpected error during download.')
+                    response = Response(
+                        'Download failed: %s' % description,
+                        HTTPStatus.BAD_REQUEST,
+                        content_type='text/plain; charset=utf-8')
+
             if origin and isinstance(response, Response):
                 response.headers['Access-Control-Allow-Origin'] = origin
                 response.headers['Vary'] = 'Origin'
