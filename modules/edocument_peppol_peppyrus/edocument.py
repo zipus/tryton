@@ -1,10 +1,11 @@
 # This file is part of Tryton.  The COPYRIGHT file at the top level of
 # this repository contains the full copyright notices and license terms.
 
+import uuid
 from base64 import b64decode, b64encode
 from functools import wraps
 from io import BytesIO
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import requests
 from lxml import etree
@@ -13,8 +14,10 @@ from trytond.i18n import gettext
 from trytond.model import fields
 from trytond.modules.edocument_peppol.exceptions import PeppolServiceError
 from trytond.pool import Pool, PoolMeta
+from trytond.protocols.wrappers import HTTPStatus
 from trytond.pyson import Eval
 from trytond.transaction import Transaction
+from trytond.url import http_host
 
 from .exceptions import PeppyrusCredentialWarning, PeppyrusError
 
@@ -56,17 +59,73 @@ class PeppolService(metaclass=PoolMeta):
             'invisible': Eval('service') != 'peppyrus',
             'required': Eval('service') == 'peppyrus',
             })
+    peppyrus_identifier = fields.Char(
+        "Identifier", readonly=True,
+        states={
+            'invisible': Eval('service') != 'peppyrus',
+            })
+    peppyrus_incoming_webhook = fields.Function(
+        fields.Char(
+            "Incoming webhook",
+            help="The URL for the incoming documents webhook."),
+        'on_change_with_peppyrus_incoming_webhook')
+    peppyrus_outgoing_webhook = fields.Function(
+        fields.Char(
+            "Outgoing webhook",
+            help="The URL for the outgoing documents webhook."),
+        'on_change_with_peppyrus_outgoing_webhook')
 
     @classmethod
     def __setup__(cls):
         super().__setup__()
         cls.service.selection.append(('peppyrus', "Peppyrus"))
+        cls._buttons.update(
+            peppyrus_new_identifier={
+                'invisible': Eval('service') != 'peppyrus',
+                'icon': 'tryton-refresh',
+                },
+            )
 
     @fields.depends('service', 'peppyrus_server')
     def on_change_service(self):
         if (self.service == 'peppyrus'
                 and not self.peppyrus_server):
             self.peppyrus_server = 'testing'
+
+    @fields.depends('peppyrus_identifier')
+    def on_change_with_peppyrus_incoming_webhook(self, name=None):
+        if self.peppyrus_identifier:
+            url_part = {
+                'identifier': self.peppyrus_identifier,
+                'database_name': Transaction().database.name,
+                }
+            return http_host() + (
+                quote(
+                    '/%(database_name)s/edocument_peppol_peppyrus/'
+                    '%(identifier)s/in'
+                    % url_part))
+
+    @fields.depends('peppyrus_identifier')
+    def on_change_with_peppyrus_outgoing_webhook(self, name=None):
+        if self.peppyrus_identifier:
+            url_part = {
+                'identifier': self.peppyrus_identifier,
+                'database_name': Transaction().database.name,
+                }
+            return http_host() + (
+                quote(
+                    '/%(database_name)s/edocument_peppol_peppyrus/'
+                    '%(identifier)s/out'
+                    % url_part))
+
+    @classmethod
+    def peppyrus_new_identifier(cls, services):
+        for service in services:
+            if service.peppyrus_identifier:
+                service.peppyrus_identifier = None
+            else:
+                service.peppyrus_identifier = uuid.uuid4().hex
+        cls.save(services)
 
     @peppyrus_api
     def _post_peppyrus(self, document):
@@ -86,7 +145,7 @@ class PeppolService(metaclass=PoolMeta):
                 'Accept': 'application/json',
                 'X-Api-Key': self.peppyrus_api_key,
                 })
-        if response.status_code == 422:
+        if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
             raise PeppolServiceError(response.json())
         response.raise_for_status()
         return response.json()['id']
@@ -112,11 +171,12 @@ class PeppolService(metaclass=PoolMeta):
             return 'cenbii-procid-ubl::' + tree.findtext('.//{*}ProfileID')
 
     def _peppyrus_document_type(self, type, tree):
+        root = tree.getroot()
+        namespace = root.nsmap.get(root.prefix)
         if type == 'bis-billing-3':
             return (
                 'busdox-docid-qns::'
-                'urn:oasis:names:specification:ubl:'
-                'schema:xsd:Invoice-2::Invoice##'
+                f'{namespace}::{etree.QName(root).localname}##'
                 + tree.findtext('.//{*}CustomizationID') + '::2.1')
 
     @peppyrus_api
@@ -132,6 +192,9 @@ class PeppolService(metaclass=PoolMeta):
                 })
         response.raise_for_status()
         message = response.json()
+        self.peppyrus_update(document, message)
+
+    def peppyrus_update(self, document, message):
         assert message['id'] == document.transmission_id
         if message['folder'] == 'sent':
             document.succeed()
@@ -193,7 +256,7 @@ class PeppolService(metaclass=PoolMeta):
                         'Accept': 'application/json',
                         'X-Api-Key': api_key,
                         })
-                if response.status_code != 404:
+                if response.status_code != HTTPStatus.NOT_FOUND:
                     response.raise_for_status()
             except Exception:
                 if not silent:

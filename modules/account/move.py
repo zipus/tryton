@@ -1864,6 +1864,21 @@ class Line(DescriptionOriginMixin, MoveLineMixin, ModelSQL, ModelView):
     def _reconciliation_sort_key(self):
         return self.maturity_date or self.date
 
+    @classmethod
+    def reconcile_automatic(cls, data=None):
+        pool = Pool()
+        Reconcile = pool.get('account.reconcile', type='wizard')
+
+        data = data.copy() if data is not None else {}
+        data['start'] = {
+            'automatic': True,
+            'only_balanced': True,
+            }
+
+        session_id, _, _ = Reconcile.create()
+        Reconcile.execute(session_id, data, 'setup')
+        Reconcile.delete(session_id)
+
 
 class LineReceivablePayableContext(ModelView):
     __name__ = 'account.move.line.receivable_payable.context'
@@ -2271,7 +2286,9 @@ class Reconcile(Wizard):
 
         if self.model and self.model.__name__ == 'account.move.line':
             lines = [l for l in self.records if not l.reconciliation]
-            return list({l.party for l in lines if l.account == account})
+            return list({
+                    l.party for l in lines
+                    if l.account == account and l.party})
 
         where = ((line.reconciliation == Null)
             & (line.state == 'valid')
@@ -2382,7 +2399,7 @@ class Reconcile(Wizard):
 
         while True:
             while not next_currency():
-                if self.show.account.party_required or True:
+                if self.show.account.party_required:
                     while not next_party():
                         if not next_account():
                             return 'end'
@@ -2473,11 +2490,6 @@ class Reconcile(Wizard):
                 date=self.show.date,
                 writeoff=self.show.write_off,
                 description=self.show.description)
-
-        if self.get_currencies(
-                self.show.account, self.show.party,
-                currency=self.show.currency):
-            return 'show'
         return 'next_'
 
 

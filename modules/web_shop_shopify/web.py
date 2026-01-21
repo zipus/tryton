@@ -356,7 +356,7 @@ class Shop(metaclass=PoolMeta):
                 for template, t_products in groupby(
                         products, key=lambda p: p.template):
                     t_products = sorted(
-                        t_products, key=template.products.index)
+                        t_products, key=lambda p: p.position or 0)
                     p_inventory_items = [
                         inventory_items[p] for p in t_products]
                     p_sale_prices = [sale_prices[p.id] for p in t_products]
@@ -1027,7 +1027,8 @@ class Shop_Warehouse(ModelView, metaclass=PoolMeta):
                             QUERY_LOCATIONS, {}, 'locations'):
                         locations.append(
                             (str(gid2id(location['id'])), location['name']))
-                self._shopify_locations_cache.set(self.shop.id, locations)
+                locations = self._shopify_locations_cache.set(
+                    self.shop.id, locations)
             except GraphQLException:
                 pass
         return locations

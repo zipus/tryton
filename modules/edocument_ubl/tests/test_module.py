@@ -31,6 +31,7 @@ def get_invoice():
 
     address = Mock(spec=Address,
         street_unstructured="St sample, 15",
+        street="St sample, 15",
         city="Scranton",
         postal_code="1000",
         subdivision=None,
@@ -60,6 +61,7 @@ def get_invoice():
             spec=Party,
             addresses=[Mock(spec=Address,
                     street_unstructured="Main street, 42",
+                    street="Main street, 42",
                     country=Mock(spec=Country,
                         code='US'))],
             identifiers=[Mock(
@@ -135,7 +137,8 @@ def get_invoice():
 class EdocumentUblTestCase(ModuleTestCase):
     "Test Edocument Ubl module"
     module = 'edocument_ubl'
-    extras = ['account_invoice', 'document_incoming_invoice', 'purchase']
+    extras = [
+        'account_invoice', 'document_incoming_invoice', 'purchase', 'sale']
 
     @with_transaction()
     def test_Invoice_2(self):

@@ -148,7 +148,7 @@ class Exclude(Constraint):
             for column, operator in self.excludes)
         where = ''
         if self.where:
-            where = ' WHERE ' + str(self.where)
+            where = ' WHERE (' + str(self.where) + ')'
         if using:
             using = 'USING ' + using
         return 'EXCLUDE %s (%s)' % (using, exclude) + where
@@ -736,7 +736,7 @@ class ModelSQL(ModelStorage):
         if count is None:
             count = transaction.database.estimated_count(
                 transaction.connection, cls.__table__())
-            cls._count_cache.set(cls.__name__, count)
+            count = cls._count_cache.set(cls.__name__, count)
         return count
 
     @classmethod

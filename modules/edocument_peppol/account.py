@@ -21,9 +21,10 @@ class Invoice(metaclass=PoolMeta):
     @property
     def peppol_required(self):
         def is_be_vat(identifier):
-            return (identifier.type == 'be_vat'
-                or (identifier.type == 'eu_vat'
-                    and identifier.code.startswith('BE')))
+            return (identifier
+                and (identifier.type == 'be_vat'
+                    or (identifier.type == 'eu_vat'
+                        and identifier.code.startswith('BE'))))
         if (self.invoice_date
                 and self.invoice_date.year >= 2026
                 and is_be_vat(self.tax_identifier)
@@ -56,7 +57,7 @@ class Invoice(metaclass=PoolMeta):
                     'invoice_peppol_required', [
                         invoice.party, invoice.company])
                 if Warning.check(warning_key):
-                    raise InvoicePeppolRequired(gettext(
+                    raise InvoicePeppolRequired(warning_key, gettext(
                             'edocument_peppol'
                             '.msg_invoice_party_peppol_required',
                             party=invoice.party.rec_name,

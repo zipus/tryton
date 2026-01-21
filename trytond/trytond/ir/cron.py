@@ -2,6 +2,7 @@
 # this repository contains the full copyright notices and license terms.
 import datetime
 import hashlib
+import json
 import logging
 import random
 import time
@@ -311,7 +312,7 @@ class Cron(DeactivableMixin, ModelSQL, ModelView):
     @classmethod
     def notify(
             cls, icon, action_id, action_value,
-            message_id, n=None, **variables):
+            message_id, n=None, user_domain=None, **variables):
         "Notify subscribed users to the current cron task"
         pool = Pool()
         User = pool.get('res.user')
@@ -322,9 +323,14 @@ class Cron(DeactivableMixin, ModelSQL, ModelView):
             notifications = []
             if action_id is not None:
                 action_id = ModelData.get_id(action_id)
-            users = User.search([
-                    ('notifications', 'in', method),
-                    ])
+            if action_value is not None and not isinstance(action_value, str):
+                action_value = json.dumps(action_value)
+            domain = [
+                ('notifications', 'in', method),
+                ]
+            if user_domain is not None:
+                domain.append(user_domain)
+            users = User.search(domain)
             for language, users in groupby(
                     users, key=lambda u: u.language):
                 language = language.code if language else None

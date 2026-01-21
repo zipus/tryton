@@ -61,6 +61,7 @@ class ShipmentOut(metaclass=PoolMeta):
                                     },
                                 },
                             },
+                        'status': None,
                         },
                     },
                 })
@@ -170,8 +171,9 @@ class ShipmentShopifyIdentifier(IdentifierMixin, ModelSQL, ModelView):
 class ShipmentOut_PackageShipping(metaclass=PoolMeta):
     __name__ = 'stock.shipment.out'
 
-    def get_shopify(self, sale):
-        fulfillment = super().get_shopify(sale)
+    def get_shopify(self, sale, fulfillment_order_fields=None):
+        fulfillment = super().get_shopify(
+            sale, fulfillment_order_fields=fulfillment_order_fields)
         if fulfillment and self.packages:
             numbers, urls = [], []
             fulfillment['trackingInfo'] = {
@@ -201,6 +203,8 @@ class Move(metaclass=PoolMeta):
         quantity = int(Uom.compute_qty(
                 self.unit, self.quantity, self.origin.unit))
         for fulfillment_order in fulfillment_orders['nodes']:
+            if fulfillment_order['status'] in {'CANCELLED', 'CLOSED'}:
+                continue
             if (fulfillment_order['assignedLocation']['location']['id']
                     != location_id):
                 continue
