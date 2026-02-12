@@ -154,12 +154,13 @@ class Period(Workflow, ModelSQL, ModelView):
                         prefix=sequence.prefix,
                         suffix=sequence.suffix,
                         type=sequence.type,
-                        number_next_internal=sequence.number_next_internal,
+                        number_next=sequence.number_next,
                         number_increment=sequence.number_increment,
                         padding=sequence.padding,
                         timestamp_rounding=sequence.timestamp_rounding,
                         timestamp_offset=sequence.timestamp_offset,
-                        last_timestamp=sequence.last_timestamp)
+                        last_timestamp=sequence.last_timestamp,
+                        company=sequence.company)
                     new_sequence.save()
                     old2new[sequence_id] = new_sequence.id
 

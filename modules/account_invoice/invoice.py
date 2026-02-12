@@ -108,6 +108,7 @@ class Invoice(
     number = fields.Char("Number", readonly=True)
     number_alnum = fields.Char("Number Alphanumeric", readonly=True)
     number_digit = fields.Integer("Number Digit", readonly=True)
+    number_digit._sql_type = 'BIGINT'
     reference = fields.Char(
         "Reference",
         states={
@@ -1154,6 +1155,7 @@ class Invoice(
         return result
 
     @property
+    @fields.depends('lines', 'type')
     def taxable_lines(self):
         taxable_lines = []
         for line in self.lines:
@@ -1594,7 +1596,7 @@ class Invoice(
                 if self.number is not None else None)
             try:
                 values['number_digit'] = int(
-                    re.sub(r'\D', '', self.number or ''))
+                    re.sub(r'\D', '', self.number or '')[-18:])
             except ValueError:
                 values['number_digit'] = None
         return values
@@ -2711,27 +2713,29 @@ class InvoiceLine(sequence_ordered(), ModelSQL, ModelView, TaxableMixin):
     def origin_name(self):
         if isinstance(self.origin, self.__class__) and self.origin.id >= 0:
             return self.origin.invoice.rec_name
-        return self.origin.rec_name if self.origin else None
+        if self.origin and self.origin.id >= 0:
+            return self.origin.rec_name
 
     @classmethod
     def default_taxes_deductible_rate(cls):
         return 1
 
     @property
+    @fields.depends(
+        'invoice', '_parent_invoice.type', 'invoice_type',
+        'taxes_deductible_rate', 'taxes', 'unit_price', 'quantity',
+        methods=['tax_date'])
     def taxable_lines(self):
-        # In case we're called from an on_change we have to use some sensible
-        # defaults
         context = Transaction().context
-        if (getattr(self, 'invoice', None)
-                and getattr(self.invoice, 'type', None)):
+        if self.invoice and self.invoice.type:
             invoice_type = self.invoice.type
         else:
-            invoice_type = getattr(self, 'invoice_type', None)
+            invoice_type = self.invoice_type
         if invoice_type == 'in':
             if context.get('_deductible_rate') is not None:
                 deductible_rate = context['_deductible_rate']
             else:
-                deductible_rate = getattr(self, 'taxes_deductible_rate', 1)
+                deductible_rate = self.taxes_deductible_rate
             if deductible_rate is None:
                 deductible_rate = 1
             if not deductible_rate:
@@ -2739,20 +2743,23 @@ class InvoiceLine(sequence_ordered(), ModelSQL, ModelView, TaxableMixin):
         else:
             deductible_rate = 1
         return [(
-                list(getattr(self, 'taxes', None)) or [],
-                ((getattr(self, 'unit_price', None) or Decimal(0))
-                    * deductible_rate),
-                getattr(self, 'quantity', None) or 0,
-                getattr(self, 'tax_date', None),
+                list(self.taxes or []),
+                (self.unit_price or Decimal(0)) * deductible_rate,
+                self.quantity or 0,
+                self.tax_date,
                 )]
 
     @property
+    @fields.depends('taxes_date', 'invoice', '_parent_invoice.id')
     def tax_date(self):
         if getattr(self, 'taxes_date', None):
             return self.taxes_date
         elif hasattr(self, 'invoice') and hasattr(self.invoice, 'tax_date'):
             return self.invoice.tax_date
+        else:
+            return super().tax_date
 
+    @fields.depends('invoice', '_parent_invoice.id', 'company')
     def _get_tax_context(self):
         if self.invoice:
             return self.invoice._get_tax_context()
@@ -2859,6 +2866,22 @@ class InvoiceLine(sequence_ordered(), ModelSQL, ModelView, TaxableMixin):
     @cached_property
     def product_name(self):
         return self.product.rec_name if self.product else ''
+
+    @cached_property
+    def product_supplier_code(self):
+        code = ''
+        if self.invoice.type == 'out':
+            if self.product:
+                code = self.product.code
+        return code
+
+    @cached_property
+    def product_customer_code(self):
+        code = ''
+        if self.invoice.type == 'in':
+            if self.product:
+                code = self.product.code
+        return code
 
     @fields.depends('product')
     def on_change_with_product_uom_category(self, name=None):

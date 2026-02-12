@@ -65,18 +65,25 @@ this repository contains the full copyright notices and license terms. -->
         </cac:PaymentTerms>
     </py:otherwise>
 </py:choose>
+<cac:AllowanceCharge py:for="allowance_charge in this.allowance_charge">
+    <cbc:ChargeIndicator>${'false' if allowance_charge.quantity > 0 else 'true'}</cbc:ChargeIndicator>
+    <py:with vars="reason_code=this.allowance_charge_code(allowance_charge, specification=specification)">
+        <cbc:AllowanceChargeReasonCode py:if="reason_code">${reason_code}</cbc:AllowanceChargeReasonCode>
+    </py:with>
+    <cbc:AllowanceChargeReason>${allowance_charge.product.name}</cbc:AllowanceChargeReason>
+    <cbc:Amount py:attrs="{'currencyID': this.invoice.currency.code}">${abs(allowance_charge.amount)}</cbc:Amount>
+    <cac:TaxCategory py:for="tax in allowance_charge.taxes">
+        ${TaxCategory(tax)}
+    </cac:TaxCategory>
+</cac:AllowanceCharge>
 <cac:TaxTotal py:for="group, lines, amount in this.taxes">
     <cbc:TaxAmount py:attrs="{'currencyID': this.invoice.currency.code}">${-amount}</cbc:TaxAmount>
     <cac:TaxSubtotal py:for="line in lines">
         <cbc:TaxableAmount py:attrs="{'currencyID': this.invoice.currency.code}">${-line.base}</cbc:TaxableAmount>
         <cbc:TaxAmount py:attrs="{'currencyID': this.invoice.currency.code}">${-line.amount}</cbc:TaxAmount>
-        <cbc:Percent py:if="line.tax.type == 'percentage' and not (specification or '').startswith('peppol')">${line.tax.rate * 100}</cbc:Percent>
+        <cbc:Percent py:if="line.tax.type == 'percentage' and not (specification or '').startswith('peppol')">${format((line.tax.rate * 100).normalize(), 'f')}</cbc:Percent>
         <cac:TaxCategory>
-            <cbc:ID py:if="line.tax.unece_category_code">${line.tax.unece_category_code}</cbc:ID>
-            <cbc:Percent py:if="line.tax.type == 'percentage'">${line.tax.rate * 100}</cbc:Percent>
-            <cac:TaxScheme py:if="line.tax.unece_code">
-                <cbc:ID>${line.tax.unece_code}</cbc:ID>
-            </cac:TaxScheme>
+            ${TaxCategory(line.tax)}
         </cac:TaxCategory>
     </cac:TaxSubtotal>
 </cac:TaxTotal>
@@ -91,15 +98,18 @@ this repository contains the full copyright notices and license terms. -->
 </cac:LegalMonetaryTotal>
 <cac:CreditNoteLine py:for="line_id, line in enumerate(this.lines, 1)">
     <cbc:ID>${line_id}</cbc:ID>
-    <cbc:CreditedQuantity py:attrs="{'unitCode': line.unit.unece_code if line.unit and line.unit.unece_code else 'C62'}">${-line.quantity}</cbc:CreditedQuantity>
+    <cbc:CreditedQuantity py:attrs="{'unitCode': line.unit.unece_code if line.unit and line.unit.unece_code else 'ZZ'}">${format(-Decimal(str(line.quantity)), 'f')}</cbc:CreditedQuantity>
     <cbc:LineExtensionAmount py:attrs="{'currencyID': this.invoice.currency.code}">${-line.amount}</cbc:LineExtensionAmount>
     <cac:Item>
         <cbc:Description py:if="line.description">${line.description}</cbc:Description>
-        <cbc:Name>${line.product_name or line.summary}</cbc:Name>
+        <cbc:Name>${line.product.name if line.product else line.summary}</cbc:Name>
+        <cac:BuyersItemIdentification py:if="line.product_customer_code">
+            <cbc:ID>${line.product_customer_code}</cbc:ID>
+        </cac:BuyersItemIdentification>
+        <cac:SellersItemIdentification py:if="line.product_supplier_code">
+            <cbc:ID>${line.product_supplier_code}</cbc:ID>
+        </cac:SellersItemIdentification>
         <py:if test="line.product">
-            <cac:SellersItemIdentification py:if="line.product.code">
-                <cbc:ID>${line.product.code}</cbc:ID>
-            </cac:SellersItemIdentification>
             <py:with vars="gtin=line.product.identifier_get(['ean', 'isbn', 'ismn'])">
                 <cac:StandardItemIdentification py:if="gtin">
                     <cbc:ID schemeID="0160">${gtin}</cbc:ID>
@@ -107,11 +117,7 @@ this repository contains the full copyright notices and license terms. -->
             </py:with>
         </py:if>
         <cac:ClassifiedTaxCategory py:for="tax in line.taxes">
-            <cbc:ID py:if="tax.unece_category_code">${tax.unece_category_code}</cbc:ID>
-            <cbc:Percent py:if="tax.type == 'percentage'">${tax.rate * 100}</cbc:Percent>
-            <cac:TaxScheme py:if="tax.unece_code">
-                <cbc:ID>${tax.unece_code}</cbc:ID>
-            </cac:TaxScheme>
+            ${TaxCategory(tax)}
         </cac:ClassifiedTaxCategory>
     </cac:Item>
     <cac:Price>

@@ -6,6 +6,7 @@ import datetime as dt
 import mimetypes
 import os
 from base64 import b64decode, b64encode
+from collections import namedtuple
 from decimal import Decimal
 from io import BytesIO
 from itertools import chain, groupby
@@ -22,13 +23,16 @@ from trytond.model import Model
 from trytond.modules.product import round_price
 from trytond.pool import Pool, PoolMeta
 from trytond.rpc import RPC
-from trytond.tools import cached_property, slugify
+from trytond.tools import cached_property, slugify, sortable_values
 from trytond.transaction import Transaction
 
 from .exceptions import InvoiceError
 from .party import ISO6523_TYPES
 
 ISO6523 = {v: k for k, v in ISO6523_TYPES.items()}
+PEPPOL_ALLOWANCES = {
+    '41', '42', '60', '62', '63', '64', '65', '66', '67', '68', '70', '71',
+    '88', '95', '100', '102', '103', '104', '105'}
 
 if not hasattr(ASTCodeGenerator, 'visit_NameConstant'):
     def visit_NameConstant(self, node):
@@ -86,7 +90,10 @@ class Invoice(Model):
         tmpl = self._get_template(template)
         if not tmpl:
             raise NotImplementedError
-        return (tmpl.generate(this=self, specification=specification)
+        return (tmpl.generate(
+                this=self,
+                specification=specification,
+                Decimal=Decimal)
             .filter(remove_comment)
             .render()
             .encode('utf-8'))
@@ -181,17 +188,62 @@ class Invoice(Model):
 
     @property
     def taxes(self):
-        def key(line):
-            return line.tax.group
-        for group, lines in groupby(
-                sorted(self.invoice.taxes, key=key), key=key):
-            lines = list(lines)
-            amount = sum(l.amount for l in lines)
-            yield group, lines, amount
+        class Tax(namedtuple(
+                    'Tax',
+                    ('type', 'rate', 'unece_category_code', 'unece_code'))):
+            @classmethod
+            def from_line(cls, line):
+                return Tax(
+                    type=line.tax.type,
+                    rate=line.tax.rate,
+                    unece_category_code=line.tax.unece_category_code,
+                    unece_code=line.tax.unece_code)
+        TaxLine = namedtuple('TaxLine', ('base', 'amount', 'tax'))
+        for group, lines in groupby(sorted(
+                    self.invoice.taxes,
+                    key=sortable_values(self._taxes_key)),
+                key=self._taxes_key):
+            tax_lines, tax_amount = [], 0
+            for tax, lines in groupby(sorted(
+                        lines, key=sortable_values(Tax.from_line)),
+                    key=Tax.from_line):
+                amount = base = 0
+                for line in lines:
+                    tax_amount += line.amount
+                    base += line.base
+                    amount += line.amount
+                tax_lines.append(TaxLine(base=base, amount=amount, tax=tax))
+            yield group, tax_lines, amount
+
+    def _taxes_key(self, line):
+        return ()
 
     @cached_property
     def lines(self):
-        return [l for l in self.invoice.lines if l.type == 'line']
+        return [
+            l for l in self.invoice.lines
+            if l.type == 'line' and not self.allowance_charge_code(l)]
+
+    @cached_property
+    def allowance_charge(self):
+        return [
+            l for l in self.invoice.lines
+            if l.type == 'line' and self.allowance_charge_code(l)]
+
+    @classmethod
+    def allowance_charge_code(cls, line, specification=None):
+        if product := line.product:
+            sequence_type = line.invoice.sequence_type
+            if ((line.quantity > 0 and sequence_type == 'invoice')
+                    or (line.quantity < 0 and sequence_type == 'credit_note')):
+                return product.unece_special_service_code
+            elif ((line.quantity < 0 and sequence_type == 'invoice')
+                    or (line.quantity < 0 and sequence_type == 'credit_note')):
+                if (specification or '').startswith('peppol'):
+                    if (product.unece_allowance_charge_code
+                            not in PEPPOL_ALLOWANCES):
+                        return
+                return product.unece_allowance_charge_code
 
     @classmethod
     def parse(cls, document):
@@ -297,11 +349,21 @@ class Invoice(Model):
 
         invoice.payment_term_date = cls._parse_2_payment_term_date(
             root.findall('./{*}PaymentTerms'))
-        invoice.lines = [
+        lines = [
             cls._parse_invoice_2_line(
-                line, company=invoice.company, currency=invoice.currency,
+                line,
+                company=invoice.company,
+                currency=invoice.currency,
                 supplier=supplier)
             for line in root.iterfind('./{*}InvoiceLine')]
+        lines += [
+            cls._parse_invoice_2_allowance_charge(
+                allowance_charge,
+                company=invoice.company,
+                currency=invoice.currency,
+                supplier=supplier)
+            for allowance_charge in root.iterfind('./{*}AllowanceCharge')]
+        invoice.lines = lines
         invoice.taxes = [
             cls._parse_2_tax(
                 tax, company=invoice.company)
@@ -325,11 +387,13 @@ class Invoice(Model):
 
         account_configuration = AccountConfiguration(1)
 
-        line = Line(type='line', company=company, currency=currency)
+        line = Line(
+            type='line', company=company, currency=currency, invoice_type='in')
         if (invoiced_quantity := invoice_line.find('./{*}InvoicedQuantity')
                 ) is not None:
             line.quantity = float(invoiced_quantity.text)
-            if (unit_code := invoiced_quantity.get('unitCode')) is not None:
+            if (unit_code := invoiced_quantity.get('unitCode')) not in {
+                    None, 'ZZ', 'XZZ'}:
                 try:
                     line.unit, = UoM.search([
                             ('unece_code', '=', unit_code),
@@ -338,6 +402,8 @@ class Invoice(Model):
                     raise InvoiceError(gettext(
                             'edocument_ubl.msg_unit_not_found',
                             code=unit_code))
+            else:
+                line.unit = None
         else:
             line.quantity = 1
             line.unit = None
@@ -359,13 +425,18 @@ class Invoice(Model):
 
         if not line.product:
             if line.description:
-                similar_lines = Line.search([
-                        ('description', 'ilike', line.description),
-                        ('invoice.company', '=', company),
-                        ('invoice.type', '=', 'in'),
-                        ('invoice.state', 'in',
-                            ['validated', 'posted', 'paid']),
-                        ],
+                similar_domain = [
+                    ('description', 'ilike', line.description),
+                    ('invoice.company', '=', company),
+                    ('invoice.type', '=', 'in'),
+                    ('invoice.state', 'in',
+                        ['validated', 'posted', 'paid']),
+                    ]
+                if line.unit:
+                    similar_domain.append(
+                        ('unit.category', '=', line.unit.category))
+                similar_lines = Line.search(
+                    similar_domain,
                     order=[('invoice.invoice_date', 'DESC')],
                     limit=1)
             else:
@@ -402,6 +473,65 @@ class Invoice(Model):
             tax_categories = invoice_line.iterfind(
                 './{*}TaxTotal/{*}TaxSubtotal/{*}TaxCategory')
         taxes = []
+        for tax_category in tax_categories:
+            domain = cls._parse_2_tax_category(tax_category)
+            domain.extend([
+                    ['OR',
+                        ('group', '=', None),
+                        ('group.kind', 'in', ['purchase', 'both']),
+                        ],
+                    ('company', '=', company.id),
+                    ])
+            try:
+                tax, = Tax.search(domain, limit=1)
+            except ValueError:
+                raise InvoiceError(gettext(
+                        'edocument_ubl.msg_tax_not_found',
+                        tax_category=etree.tostring(
+                            tax_category, pretty_print=True).decode()))
+            taxes.append(tax)
+        line.taxes = taxes
+        return line
+
+    @classmethod
+    def _parse_invoice_2_allowance_charge(
+            cls, allowance_charge, company, currency, supplier=None):
+        pool = Pool()
+        AccountConfiguration = pool.get('account.configuration')
+        Line = pool.get('account.invoice.line')
+        Tax = pool.get('account.tax')
+        Product = pool.get('product.product')
+
+        account_configuration = AccountConfiguration(1)
+
+        line = Line(
+            type='line', company=company, currency=currency, invoice_type='in')
+
+        indicator = allowance_charge.findtext('./{*}ChargeIndicator')
+        line.quantity = {'true': 1, 'false': -1}[indicator]
+
+        line.product = None
+        if code := allowance_charge.findtext('./{*}AllowanceChargeReasonCode'):
+            try:
+                line.product, = Product.search(['OR',
+                        ('unece_allowance_charge_code', '=', code),
+                        ('unece_special_service_code', '=', code),
+                        ], limit=1)
+            except ValueError:
+                pass
+        if line.product:
+            line.on_change_product()
+
+        line.account = account_configuration.get_multivalue(
+            'default_category_account_expense',
+            company=company.id)
+        line.description = allowance_charge.findtext(
+            './{*}AllowanceChargeReason')
+        line.unit_price = round_price(Decimal(allowance_charge.findtext(
+                    './{*}Amount')))
+
+        taxes = []
+        tax_categories = allowance_charge.iterfind('./{*}TaxCategory')
         for tax_category in tax_categories:
             domain = cls._parse_2_tax_category(tax_category)
             domain.extend([
@@ -469,11 +599,19 @@ class Invoice(Model):
                         code=currency_code))
         invoice.payment_term_date = cls._parse_2_payment_term_date(
             root.findall('./{*}PaymentTerms'))
-        invoice.lines = [
+        lines = [
             cls._parse_credit_note_2_line(
                 line, company=invoice.company, currency=invoice.currency,
                 supplier=supplier)
             for line in root.iterfind('./{*}CreditNoteLine')]
+        lines += [
+            cls._parse_credit_note_2_allowance_charge(
+                allowance_charge,
+                company=invoice.company,
+                currency=invoice.currency,
+                supplier=supplier)
+            for allowance_charge in root.iterfind('./{*}AllowanceCharge')]
+        invoice.lines = lines
         invoice.taxes = [
             cls._parse_2_tax(
                 tax, company=invoice.company)
@@ -497,11 +635,13 @@ class Invoice(Model):
 
         account_configuration = AccountConfiguration(1)
 
-        line = Line(type='line', company=company, currency=currency)
+        line = Line(
+            type='line', company=company, currency=currency, invoice_type='in')
         if (credited_quantity := credit_note_line.find('./{*}CreditedQuantity')
                 ) is not None:
             line.quantity = -float(credited_quantity.text)
-            if (unit_code := credited_quantity.get('unitCode')) is not None:
+            if (unit_code := credited_quantity.get('unitCode')) not in {
+                    None, 'ZZ', 'XZZ'}:
                 try:
                     line.unit, = UoM.search([
                             ('unece_code', '=', unit_code),
@@ -510,6 +650,8 @@ class Invoice(Model):
                     raise InvoiceError(gettext(
                             'edocument_ubl.msg_unit_not_found',
                             code=unit_code))
+            else:
+                line.unit = None
         else:
             line.quantity = -1
             line.unit = None
@@ -531,13 +673,18 @@ class Invoice(Model):
 
         if not line.product:
             if line.description:
-                similar_lines = Line.search([
-                        ('description', 'ilike', line.description),
-                        ('invoice.company', '=', company),
-                        ('invoice.type', '=', 'in'),
-                        ('invoice.state', 'in',
-                            ['validated', 'posted', 'paid']),
-                        ],
+                similar_domain = [
+                    ('description', 'ilike', line.description),
+                    ('invoice.company', '=', company),
+                    ('invoice.type', '=', 'in'),
+                    ('invoice.state', 'in',
+                        ['validated', 'posted', 'paid']),
+                    ]
+                if line.unit:
+                    similar_domain.append(
+                        ('unit.category', '=', line.unit.category))
+                similar_lines = Line.search(
+                    similar_domain,
                     order=[('invoice.invoice_date', 'DESC')],
                     limit=1)
             else:
@@ -597,6 +744,65 @@ class Invoice(Model):
         return line
 
     @classmethod
+    def _parse_credit_note_2_allowance_charge(
+            cls, allowance_charge, company, currency, supplier=None):
+        pool = Pool()
+        AccountConfiguration = pool.get('account.configuration')
+        Line = pool.get('account.invoice.line')
+        Tax = pool.get('account.tax')
+        Product = pool.get('product.product')
+
+        account_configuration = AccountConfiguration(1)
+
+        line = Line(
+            type='line', company=company, currency=currency, invoice_type='in')
+
+        indicator = allowance_charge.findtext('./{*}ChargeIndicator')
+        line.quantity = {'true': -1, 'false': 1}[indicator]
+
+        line.product = None
+        if code := allowance_charge.findtext('./{*}AllowanceChargeReasonCode'):
+            try:
+                line.product, = Product.search(['OR',
+                        ('unece_allowance_charge_code', '=', code),
+                        ('unece_special_service_code', '=', code),
+                        ], limit=1)
+            except ValueError:
+                pass
+        if line.product:
+            line.on_change_product()
+
+        line.account = account_configuration.get_multivalue(
+            'default_category_account_expense',
+            company=company.id)
+        line.description = allowance_charge.findtext(
+            './{*}AllowanceChargeReason')
+        line.unit_price = round_price(Decimal(allowance_charge.findtext(
+                    './{*}Amount')))
+
+        taxes = []
+        tax_categories = allowance_charge.iterfind('./{*}TaxCategory')
+        for tax_category in tax_categories:
+            domain = cls._parse_2_tax_category(tax_category)
+            domain.extend([
+                    ['OR',
+                        ('group', '=', None),
+                        ('group.kind', 'in', ['purchase', 'both']),
+                        ],
+                    ('company', '=', company.id),
+                    ])
+            try:
+                tax, = Tax.search(domain, limit=1)
+            except ValueError:
+                raise InvoiceError(gettext(
+                        'edocument_ubl.msg_tax_not_found',
+                        tax_category=etree.tostring(
+                            tax_category, pretty_print=True).decode()))
+            taxes.append(tax)
+        line.taxes = taxes
+        return line
+
+    @classmethod
     def _parse_2_supplier(cls, supplier_party, create=False):
         pool = Pool()
         Party = pool.get('party.party')
@@ -624,10 +830,20 @@ class Invoice(Model):
         pool = Pool()
         Party = pool.get('party.party')
 
-        for identifier in party_el.iterfind('./{*}PartyIdentification/{*}ID'):
+        for identifier in chain(
+                party_el.iterfind('./{*}PartyIdentification/{*}ID'),
+                party_el.iterfind('./{*}PartyLegalEntity/{*}CompanyID'),
+                party_el.iterfind('./{*}PartyTaxScheme/{*}CompanyID'),
+                ):
             if identifier.text:
+                domain = [
+                    ('code', '=', identifier.text),
+                    ]
+                if schemeId := identifier.get('schemeID'):
+                    if type := ISO6523.get(schemeId):
+                        domain.append(('type', '=', type))
                 parties = Party.search([
-                        ('identifiers.code', '=', identifier.text),
+                        ('identifiers', 'where', domain),
                         ])
                 if len(parties) == 1:
                     party, = parties
@@ -638,12 +854,22 @@ class Invoice(Model):
         pool = Pool()
         Party = pool.get('party.party')
         party = Party()
-        party.name = party_el.findtext('./{*}PartyName/{*}Name')
+        party.name = (
+            party_el.findtext('./{*}PartyLegalEntity/{*}RegistrationName')
+            or party_el.findtext('./{*}PartyName/{*}Name'))
         identifiers = []
-        for identifier in party_el.iterfind('./{*}PartyIdentification/{*}ID'):
+        identifiers_done = set()
+        for identifier in chain(
+                party_el.iterfind('./{*}PartyIdentification/{*}ID'),
+                party_el.iterfind('./{*}PartyTaxScheme/{*}CompanyID'),
+                party_el.iterfind('./{*}PartyLegalEntity/{*}CompanyID'),
+                ):
             if identifier.text:
-                identifiers.append(cls._create_2_party_identifier(
-                        identifier))
+                identifier_key = (identifier.text, identifier.get('schemeID'))
+                if identifier_key not in identifiers_done:
+                    identifiers.append(cls._create_2_party_identifier(
+                            identifier))
+                identifiers_done.add(identifier_key)
         party.identifiers = identifiers
         if (address := party_el.find('./{*}PostalAddress')
                 ) is not None:
@@ -764,29 +990,29 @@ class Invoice(Model):
                         pass
                     else:
                         return customer_code.company
-        for identifier in customer_party.iterfind(
-                './{*}Party/{*}PartyIdentification/{*}ID'):
+        party_el = customer_party.find('./{*}Party')
+        for identifier in chain(
+                party_el.iterfind('./{*}PartyIdentification/{*}ID'),
+                party_el.iterfind('./{*}PartyTaxScheme/{*}CompanyID'),
+                party_el.iterfind('./{*}PartyLegalEntity/{*}CompanyID'),
+                ):
             if identifier.text:
+                domain = [
+                    ('code', '=', identifier.text),
+                    ]
+                if schemeId := identifier.get('schemeID'):
+                    if type := ISO6523.get(schemeId):
+                        domain.append(('type', '=', type))
                 companies = Company.search([
-                        ('party.identifiers.code', '=', identifier.text),
+                        ('party.identifiers', 'where', domain),
                         ])
                 if len(companies) == 1:
                     company, = companies
                     return company
 
-        for company_id in customer_party.iterfind(
-                './{*}Party/{*}PartyTaxScheme/{*}CompanyID'):
-            companies = Company.search([
-                    ('party.identifiers.code', '=', company_id.text),
-                    ])
-            if len(companies) == 1:
-                company, = companies
-                return company
-
         for name in chain(
-                customer_party.iterfind(
-                    './{*}Party/{*}PartyTaxScheme/{*}RegistrationName'),
-                customer_party.iterfind('./{*}Party/{*}PartyName/{*}Name'),
+                party_el.iterfind('./{*}PartyTaxScheme/{*}RegistrationName'),
+                party_el.iterfind('./{*}PartyName/{*}Name'),
                 ):
             if name is None:
                 continue
