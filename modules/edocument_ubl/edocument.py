@@ -18,7 +18,7 @@ import genshi.template
 from genshi.template.astutil import ASTCodeGenerator, ASTTransformer
 from lxml import etree
 
-from trytond.i18n import gettext
+from trytond.i18n import gettext, ngettext
 from trytond.model import Model
 from trytond.modules.product import round_price
 from trytond.pool import Pool, PoolMeta
@@ -190,14 +190,16 @@ class Invoice(Model):
     def taxes(self):
         class Tax(namedtuple(
                     'Tax',
-                    ('type', 'rate', 'unece_category_code', 'unece_code'))):
+                    ('type', 'rate', 'unece_category_code', 'unece_code',
+                        'legal_notice'))):
             @classmethod
             def from_line(cls, line):
                 return Tax(
                     type=line.tax.type,
                     rate=line.tax.rate,
                     unece_category_code=line.tax.unece_category_code,
-                    unece_code=line.tax.unece_code)
+                    unece_code=line.tax.unece_code,
+                    legal_notice=line.legal_notice or '')
         TaxLine = namedtuple('TaxLine', ('base', 'amount', 'tax'))
         for group, lines in groupby(sorted(
                     self.invoice.taxes,
@@ -392,26 +394,48 @@ class Invoice(Model):
         if (invoiced_quantity := invoice_line.find('./{*}InvoicedQuantity')
                 ) is not None:
             line.quantity = float(invoiced_quantity.text)
+            digits = -Decimal(invoiced_quantity.text).as_tuple().exponent
             if (unit_code := invoiced_quantity.get('unitCode')) not in {
                     None, 'ZZ', 'XZZ'}:
                 try:
                     line.unit, = UoM.search([
                             ('unece_code', '=', unit_code),
-                            ], limit=1)
+                            ('digits', '>=', digits),
+                            ],
+                        order=[('digits', 'ASC')],
+                        limit=1)
                 except ValueError:
-                    raise InvoiceError(gettext(
+                    raise InvoiceError(ngettext(
                             'edocument_ubl.msg_unit_not_found',
-                            code=unit_code))
+                            digits,
+                            code=unit_code,
+                            digits=digits))
             else:
                 line.unit = None
         else:
             line.quantity = 1
             line.unit = None
+            digits = 0
 
         line.product = cls._parse_2_item(
             invoice_line.find('./{*}Item'), supplier=supplier)
         if line.product:
             line.on_change_product()
+            if line.unit and line.unit.digits < digits:
+                # Search the unit with enough digits
+                try:
+                    line.unit, = UoM.search([
+                            ('category', '=', line.unit.category),
+                            ('digits', '>=', digits),
+                            ['OR',
+                                ('factor', '=', line.unit.factor),
+                                ('rate', '=', line.unit.rate),
+                                ],
+                            ],
+                        order=[('digits', 'ASC')],
+                        limit=1)
+                except ValueError:
+                    pass
 
         line.description = '\n'.join(e.text for e in chain(
                 invoice_line.iterfind('./{*}Item/{*}Name'),
@@ -458,13 +482,9 @@ class Invoice(Model):
             if line.origin:
                 break
 
-        if (price_amount := invoice_line.findtext('./{*}Price/{*}PriceAmount')
-                ) is not None:
-            line.unit_price = round_price(Decimal(price_amount))
-        else:
-            line.unit_price = round_price(
-                Decimal(invoice_line.findtext('./{*}LineExtensionAmount'))
-                / Decimal(str(line.quantity)))
+        line.unit_price = round_price(
+            Decimal(invoice_line.findtext('./{*}LineExtensionAmount'))
+            / Decimal(str(line.quantity)))
 
         if invoice_line.find('./{*}Item/{*}ClassifiedTaxCategory') is not None:
             tax_categories = invoice_line.iterfind(
@@ -640,26 +660,46 @@ class Invoice(Model):
         if (credited_quantity := credit_note_line.find('./{*}CreditedQuantity')
                 ) is not None:
             line.quantity = -float(credited_quantity.text)
+            digits = -Decimal(credited_quantity.text).as_tuple().exponent
             if (unit_code := credited_quantity.get('unitCode')) not in {
                     None, 'ZZ', 'XZZ'}:
                 try:
                     line.unit, = UoM.search([
                             ('unece_code', '=', unit_code),
+                            ('digits', '>=', digits),
                             ], limit=1)
                 except ValueError:
-                    raise InvoiceError(gettext(
+                    raise InvoiceError(ngettext(
                             'edocument_ubl.msg_unit_not_found',
-                            code=unit_code))
+                            digits,
+                            code=unit_code,
+                            digits=digits))
             else:
                 line.unit = None
         else:
             line.quantity = -1
             line.unit = None
+            digits = 0
 
         line.product = cls._parse_2_item(
             credit_note_line.find('./{*}Item'), supplier=supplier)
         if line.product:
             line.on_change_product()
+            if line.unit and line.unit.digits < digits:
+                # Search the unit with enough digits
+                try:
+                    line.unit, = UoM.search([
+                            ('category', '=', line.unit.category),
+                            ('digits', '>=', digits),
+                            ['OR',
+                                ('factor', '=', line.unit.factor),
+                                ('rate', '=', line.unit.rate),
+                                ],
+                            ],
+                        order=[('digits', 'ASC')],
+                        limit=1)
+                except ValueError:
+                    pass
 
         line.description = '\n'.join(e.text for e in chain(
                 credit_note_line.iterfind('./{*}Item/{*}Name'),
@@ -707,13 +747,9 @@ class Invoice(Model):
             if line.origin:
                 break
 
-        if (price_amount := credit_note_line.findtext(
-                './{*}Price/{*}PriceAmount')) is not None:
-            line.unit_price = round_price(Decimal(price_amount))
-        else:
-            line.unit_price = round_price(
-                Decimal(credit_note_line.findtext('./{*}LineExtensionAmount'))
-                / line.quantity)
+        line.unit_price = round_price(
+            -Decimal(credit_note_line.findtext('./{*}LineExtensionAmount'))
+            / Decimal(str(line.quantity)))
 
         if (credit_note_line.find('./{*}Item/{*}ClassifiedTaxCategory')
                 is not None):
@@ -837,7 +873,7 @@ class Invoice(Model):
                 ):
             if identifier.text:
                 domain = [
-                    ('code', '=', identifier.text),
+                    ('code_compact', '=', identifier.text),
                     ]
                 if schemeId := identifier.get('schemeID'):
                     if type := ISO6523.get(schemeId):
@@ -955,7 +991,7 @@ class Invoice(Model):
                 for identifier in party.identifiers:
                     if (identifier.type in tax_identifier_types
                             and identifier.iso_6523 == scheme_id
-                            and identifier.code == value):
+                            and identifier.code_compact == value):
                         return identifier
                 else:
                     if create and scheme_id in ISO6523:
@@ -998,7 +1034,7 @@ class Invoice(Model):
                 ):
             if identifier.text:
                 domain = [
-                    ('code', '=', identifier.text),
+                    ('code_compact', '=', identifier.text),
                     ]
                 if schemeId := identifier.get('schemeID'):
                     if type := ISO6523.get(schemeId):

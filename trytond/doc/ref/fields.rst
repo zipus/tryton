@@ -191,9 +191,10 @@ Instance methods:
 
     Return the SQL expression with cast with the type of the field.
 
-.. method:: Field.sql_column(table)
+.. method:: Field.sql_column(tables, Model)
 
-    Return the Column instance based on table.
+    Return the Column or SQL expression instance for the field.
+    :ref:`tables <ref-tables>` could be updated to add new joins.
 
 .. method:: Field.set_rpc(model)
 
@@ -220,6 +221,17 @@ Default value
 =============
 
 See :ref:`default value <topics-fields_default_value>`
+
+Reading
+=======
+
+A class method could be defined for each field which must return a SQL
+expression as column instead of the default one.
+The method signature is::
+
+   column_<field name>(tables)
+
+Where ``tables`` is a nested dictionary, see :ref:`tables <ref-tables>`.
 
 Searching
 =========
@@ -1069,7 +1081,7 @@ Instance methods:
 Function
 --------
 
-.. class:: Function(field, getter[, setter[, searcher[, getter_with_context]]])
+.. class:: Function(field, [getter[, setter[, searcher[, getter_with_context]]]])
 
    A function field can emulate any other given :class:`field <Field>`.
 

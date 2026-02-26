@@ -343,6 +343,7 @@ class Party(
         return [bool_op,
             ('code', operator, code_value, *extra),
             ('identifiers.code', operator, code_value, *extra),
+            ('identifiers.code_compact', operator, code_value, *extra),
             ('name', operator, operand, *extra),
             ('contact_mechanisms.rec_name', operator, operand, *extra),
             ]
@@ -552,10 +553,12 @@ IDENTIFIER_TYPES = [
     ('au_abn', "Australian Business Number"),
     ('au_acn', "Australian Company Number"),
     ('au_tfn', "Australian Tax File Number"),
+    ('az_voen', "Azerbaijan Tax Number"),
     ('be_bis', "Belgian BIS Number"),
-    ('be_nn', "Belgian National Number"),
-    ('be_vat', "Belgian VAT Number"),
     ('be_businessid', "Belgian Company Number"),
+    ('be_nn', "Belgian National Number"),
+    ('be_ssn', "Belgian Social Security Number"),
+    ('be_vat', "Belgian VAT Number"),
     ('bg_egn', "Bulgarian Personal Identity Codes"),
     ('bg_pnf', "Bulgarian Number of a Foreigner"),
     ('bg_vat', "Bulgarian VAT Number"),
@@ -593,6 +596,7 @@ IDENTIFIER_TYPES = [
     ('ee_kmkr', "Estonian VAT Number"),
     ('ee_registrikood', "Estonian Organisation Registration Code"),
     ('eg_tn', "Egyptian Tax Registration Number"),
+    ('es_cae', "Spanish Activity Establishment Code"),
     ('es_cif', "Spanish Company Tax"),
     ('es_dni', "Spanish Personal Identity Codes"),
     ('es_nie', "Spanish Foreigner Number"),
@@ -608,6 +612,7 @@ IDENTIFIER_TYPES = [
     ('fo_vn', "Faroese Tax Number"),
     ('fr_nif', "French Tax Identification Number"),
     ('fr_nir', "French Personal Identification Number"),
+    ('fr_rcs', "French Trade Registration Number"),
     ('fr_siren', "French Company Identification Number"),
     ('fr_siret', "French Company Establishment Identification Number"),
     ('fr_tva', "French VAT Number"),
@@ -656,6 +661,7 @@ IDENTIFIER_TYPES = [
     ('mx_rfc', "Mexican Tax Number"),
     ('my_nric',
         "Malaysian National Registration Identity Card Number"),
+    ('mz_nuit', "Mozambique Tax Number"),
     ('nl_brin', "Dutch School Identification Number"),
     ('nl_bsn', "Dutch Citizen Identification Number"),
     ('nl_btw', "Dutch VAT Number"),
@@ -679,6 +685,7 @@ IDENTIFIER_TYPES = [
     ('ro_onrc', "Romanian ONRC Number"),
     ('rs_pib', "Serbian Tax Identification"),
     ('ru_inn', "Russian Tax identifier"),
+    ('ru_ogrn', "Russian Primary State Registration Number"),
     ('se_orgnr', "Swedish Company Number"),
     ('se_personnummer', "Swedish Personal Number"),
     ('se_vat', "Swedish VAT Number"),
@@ -686,9 +693,11 @@ IDENTIFIER_TYPES = [
     ('si_businessid', "Slovenian Corporate Registration Number"),
     ('si_ddv', "Slovenian VAT Number"),
     ('si_emso', "Slovenian Unique Master Citizen Number"),
+    ('si_maticna', "Slovenian Corporate Registration Number"),
     ('sk_dph', "Slovak VAT Number"),
     ('sk_rc', "Slovak Birth Number"),
     ('sm_coe', "San Marino National Tax Number"),
+    ('sn_nimea', "Senegal Tax Number"),
     ('sv_nit', "El Salvador Tax Number"),
     ('th_moa', "Thai Memorandum of Association Number"),
     ('th_pin', "Thai Personal Identification Number"),
@@ -723,6 +732,7 @@ TAX_IDENTIFIER_TYPES = [
     'at_uid',
     'au_abn',
     'au_acn',
+    'az_voen',
     'be_vat',
     'bg_vat',
     'br_cnpj',
@@ -773,6 +783,7 @@ TAX_IDENTIFIER_TYPES = [
     'mk_edb',
     'mt_vat',
     'mx_rfc',
+    'mz_nuit',
     'nl_btw',
     'no_mva',
     'nz_ird',
@@ -788,8 +799,9 @@ TAX_IDENTIFIER_TYPES = [
     'si_ddv',
     'sk_dph',
     'sm_coe',
+    'sn_nimea',
     'sv_nit',
-    'th_tin',
+    'th_moa',
     'tn_mf',
     'tr_vkn',
     'tr_vkn',
@@ -832,9 +844,12 @@ class Identifier(sequence_ordered(), DeactivableMixin, ModelSQL, ModelView):
     type_address = fields.Function(
         fields.Boolean("Type of Address"), 'on_change_with_type_address')
     code = fields.Char('Code', required=True)
+    code_compact = fields.Char("Code Compact", readonly=True, required=True)
 
     @classmethod
     def __setup__(cls):
+        cls.code.search_unaccented = False
+        cls.code_compact.search_unaccented = False
         super().__setup__()
         cls.__access__.add('party')
 
@@ -842,6 +857,11 @@ class Identifier(sequence_ordered(), DeactivableMixin, ModelSQL, ModelView):
     def __register__(cls, module_name):
         cursor = Transaction().connection.cursor()
         table = cls.__table__()
+        table_h = cls.__table_handler__(module_name)
+
+        fill_code_compact = (
+            table_h.column_exist('code')
+            and not table_h.column_exist('code_compact'))
 
         super().__register__(module_name)
 
@@ -859,6 +879,10 @@ class Identifier(sequence_ordered(), DeactivableMixin, ModelSQL, ModelView):
         # Migration from 7.4: Rename co_rut into co_nit
         cursor.execute(*table.update([table.type], ['co_nit'],
                 where=(table.type == 'co_rut')))
+
+        # Migration from 7.8: Fill code_compact
+        if fill_code_compact:
+            cursor.execute(*table.update([table.code_compact], [table.code]))
 
     @classmethod
     def get_types(cls):
@@ -882,14 +906,20 @@ class Identifier(sequence_ordered(), DeactivableMixin, ModelSQL, ModelView):
 
     @fields.depends('type', 'code')
     def on_change_with_code(self):
+        code = self.code
         if self.type and '_' in self.type:
-            module = get_cc_module(*self.type.split('_', 1))
-            if module:
-                try:
-                    return module.compact(self.code)
-                except stdnum.exceptions.ValidationError:
-                    pass
-        return self.code
+            if module := get_cc_module(*self.type.split('_', 1)):
+                if hasattr(module, 'compact'):
+                    try:
+                        code = module.compact(code)
+                    except stdnum.exceptions.ValidationError:
+                        pass
+                if hasattr(module, 'format'):
+                    try:
+                        code = module.format(code)
+                    except stdnum.exceptions.ValidationError:
+                        pass
+        return code
 
     def pre_validate(self):
         super().pre_validate()
@@ -910,6 +940,49 @@ class Identifier(sequence_ordered(), DeactivableMixin, ModelSQL, ModelView):
                             type=self.type_string,
                             code=self.code,
                             party=party))
+
+    @classmethod
+    def preprocess_values(cls, mode, values):
+        values = super().preprocess_values(mode, values)
+        if mode == 'create':
+            values['code_compact'] = values.get('code')
+            if ((type := values.get('type')) and '_' in type
+                    and (code := values.get('code'))):
+                if module := get_cc_module(*type.split('_', 1)):
+                    if hasattr(module, 'format'):
+                        try:
+                            values['code'] = module.format(code)
+                        except stdnum.exceptions.ValidationError:
+                            pass
+                    if hasattr(module, 'compact'):
+                        try:
+                            values['code_compact'] = module.compact(code)
+                        except stdnum.exceptions.ValidationError:
+                            pass
+        return values
+
+    def compute_fields(self, field_names=None):
+        values = super().compute_fields(field_names=field_names)
+        if field_names is None or {'type', 'code'} & field_names:
+            code = getattr(self, 'code', None)
+            code_compact = getattr(self, 'code_compact', None)
+            if (type := getattr(self, 'type', None)) and '_' in type and code:
+                if module := get_cc_module(*type.split('_', 1)):
+                    if hasattr(module, 'format'):
+                        code = module.format(code)
+                    if hasattr(module, 'compact'):
+                        code_compact = module.compact(code)
+                    else:
+                        code_compact = code
+                    if getattr(self, 'code', None) != code:
+                        values['code'] = code
+                    if getattr(self, 'code_compact', None) != code_compact:
+                        values['code_compact'] = code_compact
+                elif code_compact != code:
+                    values['code_compact'] = code
+            elif code_compact != code:
+                values['code_compact'] = code
+        return values
 
     @fields.depends(methods=['_notify_duplicate'])
     def on_change_notify(self):
@@ -1218,8 +1291,8 @@ class Erase(Wizard):
                     'postal_code', 'city', 'country', 'subdivision'],
                 [None] * 14),
             (ContactMechanism, [('party', '=', party_id)], True,
-                ['value', 'name', 'comment'],
-                [None, None, None]),
+                ['type', 'value', 'name', 'comment'],
+                ['other', '****', None, None]),
             ]
 
     @classmethod

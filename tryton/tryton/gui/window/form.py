@@ -322,7 +322,8 @@ class Form(TabContent):
         update('note', label, 'tryton-note', badge)
 
     def sig_switch(self, widget=None):
-        if not self.modified_save():
+        result = self.modified_save()
+        if not result and result is not None:
             return
         self.screen.switch_view()
 
@@ -354,9 +355,9 @@ class Form(TabContent):
                 and revision < revisions[-1][0]):
             revision = revisions[-1][0]
         if revision != self.screen.context.get('_datetime'):
-            self.screen.clear()
             # Update root group context that will be propagated
             self.screen.group._context['_datetime'] = revision
+            self.screen.clear()
             if self.screen.current_view.view_type != 'form':
                 self.screen.search_filter(
                     self.screen.screen_container.get_text())
@@ -629,8 +630,8 @@ class Form(TabContent):
                     b.attrs.get('keyword', 'action') == action_type
                     for b in self.screen.get_buttons())
             set_sensitive(button_id, sensitive and can_be_sensitive)
-        for button_id in ['reload', 'action']:
-            set_sensitive(button_id, sensitive)
+        set_sensitive('action', sensitive)
+        set_sensitive('reload', sensitive or (view_type != 'form'))
         set_sensitive(
             'switch',
             (position or view_type == 'form' or next_view_type != 'form')

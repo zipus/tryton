@@ -922,7 +922,9 @@
             });
         },
         switch_: function() {
-            return this.modified_save().then(() => this.screen.switch_view());
+            return this.modified_save().then(
+                () => this.screen.switch_view(),
+                (result) => result ? this.screen.switch_view() : null);
         },
         reload: function(test_modified=true) {
             const reload = () => {
@@ -1053,10 +1055,12 @@
                         revision = revisions[revisions.length - 1][0];
                     }
                     if (revision != this.screen.context._datetime) {
-                        this.screen.clear();
                         // Update group context that will be propagated by
                         // recreating new group
                         this.screen.group._context._datetime = revision;
+                        // clear after updating the datetime such that the tab
+                        // compute already the right URL
+                        this.screen.clear();
                         if (this.screen.current_view.view_type != 'form') {
                             this.screen.search_filter(
                                     this.screen.screen_container
@@ -1569,9 +1573,8 @@
                 }
                 set_sensitive(button_id, sensitive && can_be_sensitive);
             }
-            for (let button_id of ['reload', 'action']) {
-                set_sensitive(button_id, sensitive);
-            }
+            set_sensitive('action', sensitive);
+            set_sensitive('reload', sensitive || (view_type != 'form'))
             set_sensitive(
                 'switch_',
                 (position || (view_type == 'form') || (next_view_type != 'form')) &&

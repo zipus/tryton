@@ -11,12 +11,6 @@ from urllib.parse import (
     parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit)
 
 from dateutil.relativedelta import relativedelta
-
-try:
-    import html2text
-except ImportError:
-    html2text = None
-
 from genshi.core import END, START, Attrs, QName
 from genshi.template import MarkupTemplate
 from genshi.template import TemplateError as GenshiTemplateError
@@ -31,7 +25,7 @@ from trytond.model import (
     fields)
 from trytond.pool import Pool
 from trytond.pyson import Eval, If, PYSONDecoder, TimeDelta
-from trytond.report import Report
+from trytond.report import Report, html_to_text, mjml_to_html
 from trytond.sendmail import SMTPDataManager, send_message_transactional
 from trytond.tools import grouped_slice, pairwise_longest, reduce_ids
 from trytond.tools.chart import sparkline
@@ -722,6 +716,9 @@ class Activity(
                     activity=self.rec_name,
                     exception=exception)) from exception
 
+        if content.startswith('<mjml'):
+            content = mjml_to_html(content)
+
         msg = self._email(translated.email_from, to, title, content)
 
         if has_rcpt(msg):
@@ -750,9 +747,7 @@ class Activity(
         set_from_header(msg, from_, sender or from_)
         msg['To'] = to
         msg['Subject'] = subject
-        if html2text:
-            converter = html2text.HTML2Text()
-            content_text = converter.handle(content)
+        if content_text := html_to_text(content):
             msg.add_alternative(content_text, subtype='plain')
         if msg.is_multipart():
             msg.add_alternative(content, subtype='html')
@@ -915,13 +910,13 @@ class RecordActivity(Workflow, ModelSQL, ModelView):
                 ))
         cls._buttons.update(
             on_email_opened={
-                'invisible': ((Eval('state') != 'waiting')
+                'invisible': ((Eval('state') != 'done')
                     | (Eval('activity_action') != 'send_email')
                     | Eval('email_opened', False)),
                 'depends': ['state', 'activity_action', 'email_opened'],
                 },
             on_email_clicked={
-                'invisible': ((Eval('state') != 'waiting')
+                'invisible': ((Eval('state') != 'done')
                     | (Eval('activity_action') != 'send_email')
                     | Eval('email_clicked', False)),
                 'depends': ['state', 'activity_action', 'email_clicked'],

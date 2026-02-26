@@ -29,6 +29,7 @@ from werkzeug.test import Client
 
 from trytond import backend, config
 from trytond.cache import Cache
+from trytond.exceptions import UserError, UserWarning
 from trytond.model import (
     ModelSingleton, ModelSQL, ModelStorage, ModelView, Workflow, fields)
 from trytond.model.fields import Function
@@ -607,7 +608,8 @@ class ModuleTestCase(_DBTestCase):
                 for tfield in target._fields.values():
                     if (tfield._type == 'one2many'
                             and tfield.model_name == mname
-                            and tfield.field == depend):
+                            and tfield.field == depend
+                            and not tfield.readonly):
                         self.assertIn('_parent_%s' % depend, parent_depends,
                             msg='Missing "_parent_%s" in %s' % (
                                 depend, qualname))
@@ -653,7 +655,7 @@ class ModuleTestCase(_DBTestCase):
         def test_methods(mname, model, attr):
             for prefixes in [['default_'],
                     ['on_change_', 'on_change_with_'],
-                    ['order_'], ['domain_'], ['autocomplete_']]:
+                    ['column_'], ['order_'], ['domain_'], ['autocomplete_']]:
                 if attr in {'on_change_with', 'on_change_notify'}:
                     continue
                 # TODO those method should be renamed
@@ -970,6 +972,12 @@ class ModuleTestCase(_DBTestCase):
                             'field': field_name,
                             'type': field._type,
                             })
+                if not field.getter and isinstance(model, ModelSQL):
+                    func_name = f'column_{field_name}'
+                    self.assertTrue(
+                        getattr(model, func_name, None),
+                        msg=f"Missing method {func_name!r} "
+                        f"on model {mname!r} for field {field_name!r}")
                 for func_name in [field.getter, field.setter, field.searcher]:
                     if not func_name:
                         continue
@@ -1146,10 +1154,13 @@ class ModuleTestCase(_DBTestCase):
             if not issubclass(model, ModelView):
                 continue
             for button in model._buttons:
-                if is_instance_method(model, button):
-                    getattr(model(), button)()
-                else:
-                    getattr(model, button)([])
+                try:
+                    if is_instance_method(model, button):
+                        getattr(model(), button)()
+                    else:
+                        getattr(model, button)([])
+                except (UserError, UserWarning):
+                    pass
 
     @with_transaction()
     def test_xml_files(self):

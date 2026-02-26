@@ -206,6 +206,16 @@ def on_change_with_result(fieldname):
     return decorator
 
 
+def column_method(func):
+    @wraps(func)
+    def wrapper(self, tables, Model):
+        method = getattr(Model, f'column_{self.name}', None)
+        if method:
+            return method(tables)
+        return func(self, tables, Model)
+    return wrapper
+
+
 def domain_method(func):
     @wraps(func)
     def wrapper(self, domain, tables, Model):
@@ -421,7 +431,9 @@ class Field(object):
     def sql_cast(self, expression):
         return Cast(expression, self.sql_type().base)
 
-    def sql_column(self, table):
+    @column_method
+    def sql_column(self, tables, Model):
+        table, _ = tables[None]
         return Column(table, self.name)
 
     def _domain_column(self, operator, column):
@@ -451,7 +463,7 @@ class Field(object):
         table, _ = tables[None]
         name, operator, value = domain
         Operator = SQL_OPERATORS[operator]
-        column = self.sql_column(table)
+        column = self.sql_column(tables, Model)
         column = self._domain_column(operator, column)
         expression = Operator(column, self._domain_value(operator, value))
         if isinstance(expression, operators.In) and not expression.right:
@@ -464,8 +476,7 @@ class Field(object):
     @order_method
     def convert_order(self, name, tables, Model):
         "Return a SQL expression to order"
-        table, _ = tables[None]
-        return [self.sql_column(table)]
+        return [self.sql_column(tables, Model)]
 
     def set_rpc(self, model):
         for attribute, decorator, result in (
@@ -680,7 +691,7 @@ class FieldTranslate(Field):
         table, _ = tables[None]
         name, operator, value = domain
         model, join, column = self._get_translation_column(Model, name)
-        column = Coalesce(NullIf(column, ''), self.sql_column(model))
+        column = Coalesce(NullIf(column, ''), Column(model, self.name))
         column = self._domain_column(operator, column)
         Operator = SQL_OPERATORS[operator]
         assert name == self.name
@@ -731,9 +742,9 @@ class FieldTranslate(Field):
         if not self.translate:
             return super().convert_order(name, tables, Model)
         assert name == self.name
-        table, _ = tables[None]
         column = self._get_translation_order(tables, Model, name)
-        return [Coalesce(NullIf(column, ''), self.sql_column(table))]
+        return [
+            Coalesce(NullIf(column, ''), self.sql_column(tables, Model))]
 
     def definition(self, model, language):
         definition = super().definition(model, language)
